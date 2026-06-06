@@ -1,0 +1,53 @@
+# ─── Dependencies ──────────────────────────────
+node_modules/
+.pnp
+.pnp.js
+
+# ─── Next.js ───────────────────────────────────
+.next/
+out/
+build/
+
+# ─── Environment variables ─────────────────────
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+# Never commit .env — .env.example is the only one that gets committed
+
+# ─── Prisma ────────────────────────────────────
+src/generated/
+# If you ever move prisma client output, exclude it here
+
+# ─── Logs ──────────────────────────────────────
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+*.log
+
+# ─── Testing ───────────────────────────────────
+coverage/
+.nyc_output/
+
+# ─── TypeScript ────────────────────────────────
+*.tsbuildinfo
+next-env.d.ts
+
+# ─── OS files ──────────────────────────────────
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ─── Editor ────────────────────────────────────
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/
+*.swp
+*.swo
+
+# ─── Misc ──────────────────────────────────────
+.vercel
+.turbo
+*.pem
