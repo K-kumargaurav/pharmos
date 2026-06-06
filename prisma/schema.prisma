@@ -1,0 +1,362 @@
+// PharmOS Database Schema
+// Multi-tenant: every table (except medicines) is scoped by pharmacyId.
+// Use TenantDB wrapper (src/lib/tenant-db.ts) — never query raw db directly.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  // Connection URLs moved to prisma.config.ts (Prisma 7 requirement)
+}
+
+// ─── Enums ────────────────────────────────────────────────────────────────────
+
+// CDSCO drug schedule types. H/H1 require prescription, X requires narcotic register.
+enum ScheduleType {
+  H
+  H1
+  X
+}
+
+// Permission levels — full map lives in src/lib/constants.ts
+enum Role {
+  OWNER
+  MANAGER
+  STAFF
+}
+
+// CGHS = Central Govt Health Scheme, ESIC = Employee State Insurance
+enum PaymentMode {
+  CASH
+  UPI
+  CARD
+  CGHS
+  ESIC
+  CREDIT
+}
+
+enum PurchaseOrderStatus {
+  PENDING
+  PARTIALLY_PAID
+  PAID
+  OVERDUE
+}
+
+// Every important action writes an AuditLog — required for drug license audits
+enum AuditAction {
+  SALE_CREATED
+  SALE_CANCELLED
+  STOCK_ADDED
+  STOCK_ADJUSTED
+  STOCK_RETURNED
+  STOCK_DELETED
+  CUSTOMER_CREATED
+  CUSTOMER_UPDATED
+  USER_LOGIN
+  USER_CREATED
+  USER_DEACTIVATED
+  SETTINGS_UPDATED
+}
+
+// ─── Pharmacy ─────────────────────────────────────────────────────────────────
+
+model Pharmacy {
+  id            String  @id @default(cuid())
+  name          String
+  ownerName     String
+  phone         String  @unique
+  email         String? @unique
+  address       String
+  city          String
+  state         String
+  pincode       String
+  drugLicenseNo String  @unique
+  gstNumber     String?
+  isActive      Boolean @default(true)
+
+  // Atomic counter for bill numbers — prevents duplicates under concurrent requests.
+  // Always increment via UPDATE, never SELECT then INSERT. See src/lib/bill-number.ts
+  billSequence Int @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  users          PharmacyUser[]
+  inventory      InventoryBatch[]
+  sales          Sale[]
+  distributors   Distributor[]
+  customers      Customer[]
+  purchaseOrders PurchaseOrder[]
+  auditLogs      AuditLog[]
+
+  @@map("pharmacies")
+}
+
+// ─── Pharmacy User ────────────────────────────────────────────────────────────
+
+model PharmacyUser {
+  id         String   @id @default(cuid())
+  pharmacyId String
+  name       String
+  email      String   @unique
+  password   String   // bcrypt hashed
+  role       Role     @default(STAFF)
+  isActive   Boolean  @default(true)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  pharmacy Pharmacy @relation(fields: [pharmacyId], references: [id], onDelete: Cascade)
+
+  @@map("pharmacy_users")
+}
+
+// ─── Medicine ─────────────────────────────────────────────────────────────────
+// Global shared table — no pharmacyId. Built by all pharmacies scanning barcodes.
+// First pharmacy to scan an unknown medicine adds it for everyone.
+// isVerified = false means user-submitted, pending admin review.
+
+model Medicine {
+  id                  String        @id @default(cuid())
+  gtin                String?       @unique // GS1 barcode from the box
+  brandName           String
+  genericName         String
+  manufacturer        String
+  saltComposition     String
+  strength            String
+  form                String        // tablet | syrup | injection | cream | drops
+  packSize            String
+  gstRate             Float         // 0 | 5 | 12 | 18 — fixed by govt per medicine
+  hsnCode             String?
+  scheduleType        ScheduleType? // null = OTC, no prescription needed
+  therapeuticCategory String?
+  isVerified          Boolean       @default(false)
+  addedBy             String?       // pharmacyId that first scanned this
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  inventoryBatches InventoryBatch[]
+
+  @@index([brandName])
+  @@index([genericName])
+  @@index([gtin])
+  @@map("medicines")
+}
+
+// ─── Inventory Batch ──────────────────────────────────────────────────────────
+// Tracked at batch level (not just medicine level) because:
+// - Different batches have different expiry dates → needed for alerts
+// - FIFO selling: oldest batch sells first to minimize expiry losses
+// - Distributor returns require batch-level records
+
+model InventoryBatch {
+  id            String   @id @default(cuid())
+  pharmacyId    String
+  medicineId    String
+  distributorId String?
+
+  batchNumber       String
+  expiryDate        DateTime
+  manufacturingDate DateTime?
+
+  purchasePrice Float
+  mrp           Float    // MRP is GST-inclusive in India
+  sellingPrice  Float
+
+  quantityReceived  Int
+  quantityAvailable Int
+  quantityReturned  Int @default(0)
+
+  // Prevents two concurrent sales from overselling the last unit.
+  // Deduction uses: UPDATE ... WHERE version = ? AND quantityAvailable >= ?
+  // 0 rows affected = race condition caught. See src/lib/inventory-lock.ts
+  version Int @default(0)
+
+  reorderPoint Int @default(10)
+
+  purchaseDate DateTime @default(now())
+
+  // Once an alert fires at a threshold, never fire again for that batch
+  alertSent90Days Boolean @default(false)
+  alertSent60Days Boolean @default(false)
+  alertSent30Days Boolean @default(false)
+
+  // Soft delete — never hard delete stock records (compliance requirement)
+  deletedAt DateTime?
+  deletedBy String?
+  createdBy String?
+  updatedBy String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  pharmacy    Pharmacy     @relation(fields: [pharmacyId], references: [id], onDelete: Cascade)
+  medicine    Medicine     @relation(fields: [medicineId], references: [id])
+  distributor Distributor? @relation(fields: [distributorId], references: [id])
+  saleItems   SaleItem[]
+
+  @@unique([pharmacyId, medicineId, batchNumber])
+  @@index([pharmacyId, expiryDate])        // expiry alert queries
+  @@index([pharmacyId, quantityAvailable]) // low stock queries
+  @@index([pharmacyId, deletedAt])         // soft delete filter
+  @@index([medicineId])
+  @@map("inventory_batches")
+}
+
+// ─── Distributor ──────────────────────────────────────────────────────────────
+
+model Distributor {
+  id         String  @id @default(cuid())
+  pharmacyId String
+  name       String
+  phone      String
+  email      String?
+  address    String?
+  gstNumber  String?
+  dlNumber   String? // Distributor's drug license number
+  creditDays Int     @default(30)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  pharmacy       Pharmacy        @relation(fields: [pharmacyId], references: [id], onDelete: Cascade)
+  inventory      InventoryBatch[]
+  purchaseOrders PurchaseOrder[]
+
+  @@map("distributors")
+}
+
+// ─── Purchase Order ───────────────────────────────────────────────────────────
+
+model PurchaseOrder {
+  id            String              @id @default(cuid())
+  pharmacyId    String
+  distributorId String
+  invoiceNumber String?
+  orderDate     DateTime            @default(now())
+  dueDate       DateTime
+  totalAmount   Float
+  paidAmount    Float               @default(0)
+  status        PurchaseOrderStatus @default(PENDING)
+  notes         String?
+
+  pharmacy    Pharmacy    @relation(fields: [pharmacyId], references: [id], onDelete: Cascade)
+  distributor Distributor @relation(fields: [distributorId], references: [id])
+
+  @@map("purchase_orders")
+}
+
+// ─── Customer ─────────────────────────────────────────────────────────────────
+
+model Customer {
+  id         String  @id @default(cuid())
+  pharmacyId String
+  name       String
+  phone      String
+  age        Int?
+  gender     String?
+  address    String?
+  isCGHS     Boolean @default(false)
+  cgshId     String?
+  isESIC     Boolean @default(false)
+  esicId     String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  pharmacy Pharmacy @relation(fields: [pharmacyId], references: [id], onDelete: Cascade)
+  sales    Sale[]
+
+  // Phone is unique per pharmacy — same number can exist across different pharmacies
+  @@unique([pharmacyId, phone])
+  @@map("customers")
+}
+
+// ─── Sale ─────────────────────────────────────────────────────────────────────
+
+model Sale {
+  id         String  @id @default(cuid())
+  pharmacyId String
+  customerId String?
+  billNumber String
+  createdBy  String  // userId — for audit trail
+
+  subtotal       Float
+  discountAmount Float @default(0)
+
+  // Stored as JSON: { "0": 0, "5": 45.50, "12": 120, "18": 0 }
+  // Each GST rate tracked separately — required for GSTR-1 filing
+  gstBreakdown Json
+  totalGst     Float
+  totalAmount  Float
+
+  paymentMode PaymentMode
+  paymentRef  String?     // UPI transaction ID, CGHS card number etc.
+
+  prescriptionUrl String? // R2 storage key — never a public URL
+  doctorName      String?
+  doctorRegNo     String?
+
+  // Prevents duplicate bills if the request is retried (network failure etc.)
+  idempotencyKey String? @unique
+
+  createdAt DateTime @default(now())
+
+  pharmacy Pharmacy  @relation(fields: [pharmacyId], references: [id], onDelete: Cascade)
+  customer Customer? @relation(fields: [customerId], references: [id])
+  items    SaleItem[]
+
+  @@unique([pharmacyId, billNumber])
+  @@index([pharmacyId, createdAt])   // date range queries for reports
+  @@index([pharmacyId, customerId])  // customer purchase history
+  @@index([idempotencyKey])
+  @@map("sales")
+}
+
+// ─── Sale Item ────────────────────────────────────────────────────────────────
+
+model SaleItem {
+  id               String  @id @default(cuid())
+  saleId           String
+  inventoryBatchId String
+
+  quantity       Int
+  unitPrice      Float   // Snapshot at time of sale — price may change later
+  discountAmount Float   @default(0)
+  discountType   String? // "flat" | "percent"
+  gstRate        Float   // Snapshot — GST rate may change, old bills must stay accurate
+  gstAmount      Float
+  totalAmount    Float
+
+  sale           Sale           @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  inventoryBatch InventoryBatch @relation(fields: [inventoryBatchId], references: [id])
+
+  @@index([inventoryBatchId]) // shrinkage reports
+  @@map("sale_items")
+}
+
+// ─── Audit Log ────────────────────────────────────────────────────────────────
+// Full history of every important action. Required for drug license inspections.
+// Written via src/services/audit.service.ts — never throws, failure is silent.
+
+model AuditLog {
+  id         String      @id @default(cuid())
+  pharmacyId String
+  userId     String
+  userEmail  String      // Snapshot — user may be deleted later
+  action     AuditAction
+  entityType String
+  entityId   String
+  oldData    Json?
+  newData    Json?
+  ipAddress  String?
+  userAgent  String?
+  createdAt  DateTime    @default(now())
+
+  pharmacy Pharmacy @relation(fields: [pharmacyId], references: [id], onDelete: Cascade)
+
+  @@index([pharmacyId, createdAt])
+  @@index([pharmacyId, entityType, entityId])
+  @@map("audit_logs")
+}
